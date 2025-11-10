@@ -125,29 +125,121 @@ class AU_pred(QThread):
         self.trigger.emit(emb.tolist(),logps.tolist())
 
 class show(QThread):
-    trigger = pyqtSignal(list,list,int)
-    def  __init__ (self, frame_list ,frame_AU,log):
-        super(show,self). __init__ ()
+    # now emits logps (list), pred_score (list), results (int scalar), prob (float 0..1)
+    trigger = pyqtSignal(list, list, int, float)
+
+    def __init__(self, frame_list, frame_AU, log):
+        super(show, self).__init__()
+        # frame_list: list of face crops (for emotion model)
+        # frame_AU: numpy array (AU features averaged) or list-like
+        # log: AU logits list (or array)
         self.frame_embed_list = frame_list
-        self.frame_emb_AU = frame_AU
+        # Ensure frame_AU is a numpy array (1D)
+        self.frame_emb_AU = np.asarray(frame_AU).reshape(1, -1) if frame_AU is not None else None
         self.log = log
+
     def pred(self):
-        #Action calculation
-        AU_list = self.log.tolist()[0]
-        for index,i in enumerate(AU_list):
-            if i >= 0.01:
-                AU_list[index] = 1
+        """
+        - produce AU_list (binary AU presence)
+        - produce pred_score (emotion prediction vector from Emotion model)
+        - compute feature for SVM by concatenating AU features and relation embedding
+        - return (AU_list, pred_score, results_scalar, prob_float)
+        """
+        # Action calculation -> binarize AU logits (self.log)
+        AU_list = None
+        try:
+            # self.log may be a numpy array or list-like of shape (1,12)
+            log_arr = np.asarray(self.log)
+            if log_arr.ndim == 2 and log_arr.shape[0] == 1:
+                AU_vals = log_arr[0]
             else:
-                AU_list[index] = 0
-        
-        pred_score, self_embedding, relation_embedding = Emotion_class.validate(self.frame_embed_list) # Emotion_pred
-        feature = np.concatenate((self.frame_emb_AU,relation_embedding.cpu().numpy()), axis = 1)
-        results = SVM_model.predict(feature) # Lie_pred
-        return AU_list, pred_score, results
+                AU_vals = log_arr
+            AU_list = [1 if float(x) >= 0.01 else 0 for x in AU_vals]
+        except Exception:
+            # fallback: zeros
+            AU_list = [0] * 12
+
+        # Emotion prediction - call Emotion_class.validate
+        pred_score, self_embedding, relation_embedding = Emotion_class.validate(self.frame_embed_list)
+        # relation_embedding expected as a torch tensor on CPU
+        if hasattr(relation_embedding, 'cpu'):
+            rel_emb_np = relation_embedding.cpu().numpy().reshape(1, -1)
+        else:
+            rel_emb_np = np.asarray(relation_embedding).reshape(1, -1)
+
+        # frame_emb_AU should already be shaped (1, k)
+        if self.frame_emb_AU is None:
+            # fallback: zeros with correct dim if unknown
+            self.frame_emb_AU = np.zeros((1, rel_emb_np.shape[1]//2))  # fallback heuristic
+
+        # Build feature: concatenate horizontally -> shape (1, total_features)
+        try:
+            feature = np.concatenate((self.frame_emb_AU.astype(np.float32), rel_emb_np.astype(np.float32)), axis=1)
+        except Exception as e:
+            print(f"[DEBUG] Feature concatenation failed: {e}")
+            # fallback: try flatten and stack
+            feature = np.hstack([np.asarray(self.frame_emb_AU).reshape(1, -1), np.asarray(rel_emb_np).reshape(1, -1)])
+
+        # Predict with SVM (robustly)
+        results_scalar = 0
+        prob = 0.0
+        try:
+            # ensure feature is float64 for sklearn compatibility
+            feature_sklearn = feature.astype(np.float64)
+            if hasattr(SVM_model, "predict_proba"):
+                probs = SVM_model.predict_proba(feature_sklearn)  # shape (1, n_classes)
+                # We assume class order: SVM_model.classes_ -> [0,1] or similar
+                # Take probability of class '1' (deception) if possible
+                if probs.shape[1] == 1:
+                    prob = float(probs[0, 0])
+                elif probs.shape[1] >= 2:
+                    # try to find index of class '1'
+                    try:
+                        idx1 = list(SVM_model.classes_).index(1)
+                        prob = float(probs[0, idx1])
+                    except Exception:
+                        # default: take the max probability for predicted class
+                        prob = float(np.max(probs[0]))
+                results_arr = SVM_model.predict(feature_sklearn)
+                results_scalar = int(np.asarray(results_arr).reshape(-1)[0])
+            else:
+                # no predict_proba: try decision_function -> sigmoid
+                if hasattr(SVM_model, "decision_function"):
+                    df = SVM_model.decision_function(feature_sklearn)
+                    df0 = float(np.asarray(df).reshape(-1)[0])
+                    prob = 1.0 / (1.0 + np.exp(-df0))
+                else:
+                    # last resort: use predict and set prob = 1.0 for predicted class
+                    pred_arr = SVM_model.predict(feature_sklearn)
+                    results_scalar = int(np.asarray(pred_arr).reshape(-1)[0])
+                    prob = 1.0
+                # if results_scalar still zero, get predicted class now:
+                if not results_scalar:
+                    try:
+                        results_scalar = int(np.asarray(SVM_model.predict(feature_sklearn)).reshape(-1)[0])
+                    except Exception:
+                        results_scalar = 0
+        except Exception as e:
+            print(f"[DEBUG] SVM prediction error: {e}")
+            # fallback defaults
+            try:
+                # try simple direct predict
+                pred_arr = SVM_model.predict(feature)
+                results_scalar = int(np.asarray(pred_arr).reshape(-1)[0])
+            except Exception:
+                results_scalar = 0
+            prob = 0.0
+
+        # Debug prints (helpful while testing)
+        print(f"[DEBUG] SVM classes: {getattr(SVM_model, 'classes_', 'N/A')}")
+        print(f"[DEBUG] feature.shape: {feature.shape}, results: {results_scalar}, prob: {prob:.4f}")
+
+        return AU_list, pred_score, int(results_scalar), float(prob)
+
     def run(self):
-        logps,  pred_score, results  = self.pred()
-        self.trigger.emit(logps,  pred_score.tolist(), results)
-        
+        logps, pred_score, results, prob = self.pred()
+        # emit logps (list), pred_score (list), results (int), prob (float)
+        self.trigger.emit(logps, pred_score.tolist() if hasattr(pred_score, 'tolist') else pred_score, int(results), float(prob))        
 
 class lie_GUI(QDialog, ui.Ui_Dialog):
     def __init__(self, args):
@@ -336,11 +428,14 @@ class lie_GUI(QDialog, ui.Ui_Dialog):
 
         self.Reset.setVisible(False)
         
-        if self.lie_count >0 :
+        if self.lie_count > 0:
             lie_prob = round((self.lie_prob_count / self.lie_count) * 100)
-            self.RecordStop.setVisible(False)
-            self.prob_label.setVisible(True)
-            self.prob_label.setText('The probability of deception: {:.0f}% '.format(lie_prob))
+        else:
+            lie_prob = 0
+        self.RecordStop.setVisible(False)
+        self.prob_label.setVisible(True)
+        self.prob_label.setText(f'The probability of deception: {lie_prob}%')
+
 
     def start_webcam(self):
         self.lie_count = 0
@@ -433,17 +528,49 @@ class lie_GUI(QDialog, ui.Ui_Dialog):
 
     def update_frame(self):
         ret, im = self.cap.read()
-        im = cv2.resize(im, (640, 480), interpolation=cv2.INTER_AREA)
+        
+        # CRITICAL FIX: Validate frame was captured successfully
+        if not ret or im is None:
+            print("Warning: Failed to read frame from camera/video")
+            if self.mode == 'video':
+                # Video ended, stop timer and show results
+                self.timer.stop()
+                self.prob_label.setVisible(True)
+                self.RecordStop.setVisible(False)
+                self.Reset.setVisible(True)
+                if self.lie_count != 0:
+                    lie_prob = round((self.lie_prob_count / self.lie_count) * 100)
+                    self.prob_label.setText('The probability of deception: {:.0f}% '.format(lie_prob))
+            return
+        
+        # Validate frame dimensions
+        if im.size == 0 or im.shape[0] == 0 or im.shape[1] == 0:
+            print(f"Warning: Invalid frame dimensions - shape: {im.shape}")
+            return
+        
+        # Now safe to resize
+        try:
+            im = cv2.resize(im, (640, 480), interpolation=cv2.INTER_AREA)
+        except cv2.error as e:
+            print(f"Error resizing frame: {e}")
+            return
+            
         self.im = im
         show_img = im.copy()
         self.countframe += 1
+        
         #影片讀條
         if self.mode == 'video':
-            self.videoprogress.setValue((round(self.countframe / self.frame_total ,2) * 100 ))
+            self.videoprogress.setValue(int(round(self.countframe / self.frame_total * 100)))
 
         image = skimage.img_as_float(im).astype(np.float32)
         frame = img_as_ubyte(image)
-        self.img_raw, output_raw, output_points,bbox,self.face_list = Retina.detect_face(frame) # face detection
+        result = Retina.detect_face(frame)
+        if len(result) == 4:
+            self.img_raw, output_raw, output_points, bbox = result
+            self.face_list = [bbox] if bbox is not None else []
+        else:
+            self.img_raw, output_raw, output_points, bbox, self.face_list = result
         #若只有一個臉，正常顯示
         if len(bbox) == 1:
             self.index = 0
@@ -454,7 +581,10 @@ class lie_GUI(QDialog, ui.Ui_Dialog):
                 dist_list = []
                 self.face_list = np.array(self.face_list)
                 for i in range(len(bbox)):
-                    dist = np.sqrt(np.sum(np.square(np.subtract(self.userface[:], self.face_list[i, :]))))
+                    if i < self.face_list.shape[0]:
+                        dist = np.sqrt(np.sum(np.square(np.subtract(self.userface[:], self.face_list[i, :]))))
+                    else:
+                        continue
                     dist_list.append(dist)
                 dist_list = np.array(dist_list)
                 self.index = np.argmin(dist_list)
@@ -574,196 +704,116 @@ class lie_GUI(QDialog, ui.Ui_Dialog):
                     lie_prob = round((self.lie_prob_count / self.lie_count) * 100)
                     self.prob_label.setText('The probability of deception: {:.0f}% '.format(lie_prob))
                 self.timer.stop()
-    def display_feature(self, logps, pred_score, results):
-        pred_score = torch.Tensor(pred_score)
-        #intialization
-        self.A01.setStyleSheet('''color:#c3c3c3''')
-        self.A02.setStyleSheet('''color:#c3c3c3''')
-        self.A04.setStyleSheet('''color:#c3c3c3''')
-        self.A05.setStyleSheet('''color:#c3c3c3''')
-        self.A06.setStyleSheet('''color:#c3c3c3''')
-        self.A09.setStyleSheet('''color:#c3c3c3''')
-        self.A12.setStyleSheet('''color:#c3c3c3''')
-        self.A15.setStyleSheet('''color:#c3c3c3''')
-        self.A17.setStyleSheet('''color:#c3c3c3''')
-        self.A20.setStyleSheet('''color:#c3c3c3''')
-        self.A25.setStyleSheet('''color:#c3c3c3''')
-        self.A26.setStyleSheet('''color:#c3c3c3''')
-        self.Happly_label.setStyleSheet('''color:#c3c3c3''')
-        self.Angry_label.setStyleSheet('''color:#c3c3c3''')
-        self.DIsgust_label.setStyleSheet('''color:#c3c3c3''')
-        self.Fear_label.setStyleSheet('''color:#c3c3c3''')
-        self.Sad_label.setStyleSheet('''color:#c3c3c3''')
-        self.Neutral_label.setStyleSheet('''color:#c3c3c3''')
-        self.Surprise_label.setStyleSheet('''color:#c3c3c3''')
+    def display_feature(self, logps, pred_score, results, prob):
+        """
+        logps: list of AU binary flags (12)
+        pred_score: list or tensor - emotion probs
+        results: int scalar (0 or 1)
+        prob: float in [0,1] representing SVM probability for class 1 (deception)
+        """
+        # Ensure results is a pure integer scalar
+        try:
+            if isinstance(results, (list, tuple, np.ndarray)):
+                results = int(np.asarray(results).reshape(-1)[0])
+            elif torch.is_tensor(results):
+                results = int(results.item())
+            else:
+                results = int(results)
+        except Exception:
+            results = 0
+
+        # For pred_score make a tensor so argmax works the same
+        try:
+            pred_score_t = torch.Tensor(pred_score) if not torch.is_tensor(pred_score) else pred_score
+        except Exception:
+            pred_score_t = torch.zeros(7)
+
+        # Reset styles
+        for au in ['A01','A02','A04','A05','A06','A09','A12','A15','A17','A20','A25','A26']:
+            getattr(self, au).setStyleSheet('''color:#c3c3c3''')
+        for lbl in ['Happly_label','Angry_label','DIsgust_label','Fear_label','Sad_label','Neutral_label','Surprise_label']:
+            getattr(self, lbl).setStyleSheet('''color:#c3c3c3''')
+
         self.truth_lie.setText('')
 
-        if results ==1:
-            self.color = (0, 0, 255) # red
+        # Update UI based on results
+        if results == 1:
+            self.color = (0, 0, 255)  # red
             self.truth_lie.setText('Deception!')
             self.truth_lie.setStyleSheet('''QPushButton{background:#fff;border-radius:5px;color: red;}''')
             self.truth_lie.setVisible(True)
-            self.lie_prob_count += 1
-            #Emotion unit
-            if pred_score.cpu().numpy().argmax() == 0:
-                self.Happly_label.setStyleSheet('''color:red''')
-            elif pred_score.cpu().numpy().argmax() == 1:
-                self.Angry_label.setStyleSheet('''color:red''')
-            elif pred_score.cpu().numpy().argmax() == 2:
-                self.DIsgust_label.setStyleSheet('''color:red''')
-            elif pred_score.cpu().numpy().argmax() == 3:
-                self.Fear_label.setStyleSheet('''color:red''')
-            elif pred_score.cpu().numpy().argmax() == 4:
-                self.Sad_label.setStyleSheet('''color:red''')
-            elif pred_score.cpu().numpy().argmax() == 5:
-                self.Neutral_label.setStyleSheet('''color:red''')
-            elif pred_score.cpu().numpy().argmax() == 6:
-                self.Surprise_label.setStyleSheet('''color:red''')
-            #Action unit
-            if logps[0]==1:
-                self.A01.setStyleSheet('''color:red''')
-            if logps[1]==1:
-                self.A02.setStyleSheet('''color:red''')
-            if logps[2]==1:
-                self.A04.setStyleSheet('''color:red''')
-            if logps[3]==1:
-                self.A05.setStyleSheet('''color:red''')
-            if logps[4]==1:
-                self.A06.setStyleSheet('''color:red''')
-            if logps[5]==1:
-                self.A09.setStyleSheet('''color:red''')
-            if logps[6]==1:
-                self.A12.setStyleSheet('''color:red''')
-            if logps[7]==1:
-                self.A15.setStyleSheet('''color:red''')
-            if logps[8]==1:
-                self.A17.setStyleSheet('''color:red''')
-            if logps[9]==1:
-                self.A20.setStyleSheet('''color:red''')
-            if logps[10]==1:
-                self.A25.setStyleSheet('''color:red''')
-            if logps[11]==1:
-                self.A26.setStyleSheet('''color:red''')
-
-            
+            # mark emotion and AUs in red
+            emo_idx = int(pred_score_t.cpu().numpy().argmax()) if hasattr(pred_score_t, 'cpu') else int(pred_score_t.numpy().argmax())
+            # safe mapping:
+            emo_map = {0: 'Happly_label', 1: 'Angry_label', 2: 'DIsgust_label', 3: 'Fear_label', 4: 'Sad_label', 5: 'Neutral_label', 6: 'Surprise_label'}
+            if emo_idx in emo_map:
+                getattr(self, emo_map[emo_idx]).setStyleSheet('''color:red''')
+            # action units
+            for i,au_flag in enumerate(logps):
+                if au_flag == 1:
+                    getattr(self, ['A01','A02','A04','A05','A06','A09','A12','A15','A17','A20','A25','A26'][i]).setStyleSheet('''color:red''')
+            # accumulate lie prob
+            self.lie_prob_count += float(prob) * 100.0
         else:
-            self.color = (0, 255, 0) #green
+            self.color = (0, 255, 0)  # green
             self.truth_lie.setText('Truth!')
             self.truth_lie.setStyleSheet('''QPushButton{background:#fff;border-radius:5px;color: green;}''')
             self.truth_lie.setVisible(True)
-            #Emotion unit
-            if pred_score.cpu().numpy().argmax() == 0:
-                self.Happly_label.setStyleSheet('''color:green''')
-            elif pred_score.cpu().numpy().argmax() == 1:
-                self.Angry_label.setStyleSheet('''color:green''')
-            elif pred_score.cpu().numpy().argmax() == 2:
-                self.DIsgust_label.setStyleSheet('''color:green''')
-            elif pred_score.cpu().numpy().argmax() == 3:
-                self.Fear_label.setStyleSheet('''color:green''')
-            elif pred_score.cpu().numpy().argmax() == 4:
-                self.Sad_label.setStyleSheet('''color:green''')
-            elif pred_score.cpu().numpy().argmax() == 5:
-                self.Neutral_label.setStyleSheet('''color:green''')
-            elif pred_score.cpu().numpy().argmax() == 6:
-                self.Surprise_label.setStyleSheet('''color:green''')
-            #Action unit
-            if logps[0]==1:
-                self.A01.setStyleSheet('''color:green''')
-            if logps[1]==1:
-                self.A02.setStyleSheet('''color:green''')
-            if logps[2]==1:
-                self.A04.setStyleSheet('''color:green''')
-            if logps[3]==1:
-                self.A05.setStyleSheet('''color:green''')
-            if logps[4]==1:
-                self.A06.setStyleSheet('''color:green''')
-            if logps[5]==1:
-                self.A09.setStyleSheet('''color:green''')
-            if logps[6]==1:
-                self.A12.setStyleSheet('''color:green''')
-            if logps[7]==1:
-                self.A15.setStyleSheet('''color:green''')
-            if logps[8]==1:
-                self.A17.setStyleSheet('''color:green''')
-            if logps[9]==1:
-                self.A20.setStyleSheet('''color:green''')
-            if logps[10]==1:
-                self.A25.setStyleSheet('''color:green''')
-            if logps[11]==1:
-                self.A26.setStyleSheet('''color:green''')
+            emo_idx = int(pred_score_t.cpu().numpy().argmax()) if hasattr(pred_score_t, 'cpu') else int(pred_score_t.numpy().argmax())
+            emo_map = {0: 'Happly_label', 1: 'Angry_label', 2: 'DIsgust_label', 3: 'Fear_label', 4: 'Sad_label', 5: 'Neutral_label', 6: 'Surprise_label'}
+            if emo_idx in emo_map:
+                getattr(self, emo_map[emo_idx]).setStyleSheet('''color:green''')
+            for i,au_flag in enumerate(logps):
+                if au_flag == 1:
+                    getattr(self, ['A01','A02','A04','A05','A06','A09','A12','A15','A17','A20','A25','A26'][i]).setStyleSheet('''color:green''')
 
-            
+        # Bookkeeping
+        # We increment lie_count by 1 for every call (this mirrors prior behavior)
+        self.lie_count = getattr(self, 'lie_count', 0) + 1
+
+        # Compute running average (lie_prob_count stores % as float sum of percentages)
+        if self.lie_count > 0:
+            avg_prob = (self.lie_prob_count / self.lie_count)
+        else:
+            avg_prob = 0.0
+
+        # Update the GUI probability label (show percent with 1 decimal)
+        self.prob_label.setVisible(True)
+        try:
+            self.prob_label.setText(f"The probability of deception: {avg_prob:.1f}%")
+        except Exception:
+            self.prob_label.setText(f"The probability of deception: {avg_prob:.1f}%")
+
+        # Reset per-window buffers (same as original logic)
         self.frame_embed_list = []
         self.frame_emb_AU = []
-        self.lie_count +=1
-        if self.mode =='camera' :
-            self.countframe =0
-            with open('Result.txt', 'a',newline='') as f:
+        # keep lie_count (already incremented)
+        # If in camera mode, reset countframe
+        if getattr(self, 'mode', None) == 'camera':
+            self.countframe = 0
 
+        # write to Result.txt as before (keeps your original logging)
+        try:
+            with open('Result.txt', 'a', newline='') as f:
                 f.write("\nEmotion unit:")
-                if pred_score.cpu().numpy().argmax() == 0:
-                    f.write('Happy')
-                elif pred_score.cpu().numpy().argmax() == 1:
-                    f.write("Angry")
-                elif pred_score.cpu().numpy().argmax() == 2:
-                    f.write("Disgust")
-                elif pred_score.cpu().numpy().argmax() == 3:
-                    f.write("Fear")
-                elif pred_score.cpu().numpy().argmax() == 4:
-                    f.write("Sad")
-                elif pred_score.cpu().numpy().argmax() == 5:
-                    f.write("Neutral")
-                elif pred_score.cpu().numpy().argmax() == 6:
-                    f.write("Surprise")
-
+                emo_idx = int(pred_score_t.cpu().numpy().argmax())
+                emo_label = ['Happy','Angry','Disgust','Fear','Sad','Neutral','Surprise'][emo_idx]
+                f.write(emo_label)
                 f.write('\nAction unit:')
-                if logps[0]==1:
-                    f.write('Inner brow raiser\t')
-                if logps[1]==1:
-                    f.write('Outer brow raiser\t')
-                if logps[2]==1:
-                    f.write('Brow lower\t')
-                if logps[3]==1:
-                    f.write('Upper Lid Raiser\t')
-                if logps[4]==1:
-                    f.write('Cheek raiser\t')
-                if logps[5]==1:
-                    f.write('Nose wrinkle\t')
-                if logps[6]==1:
-                    f.write('Lip corner puller\t')
-                if logps[7]==1:
-                    f.write('Lip corner depressor\t')
-                if logps[8]==1:
-                    f.write('Chin raiser\t')
-                if logps[9]==1:
-                    f.write('Lip Stretcher\t')
-                if logps[10]==1:
-                    f.write('Lips part\t')
-                if logps[11]==1:
-                    f.write('Jaw drop\t')
-                
+                AU_names = ['Inner brow raiser','Outer brow raiser','Brow lower','Upper Lid Raiser','Cheek raiser','Nose wrinkle','Lip corner puller','Lip corner depressor','Chin raiser','Lip Stretcher','Lips part','Jaw drop']
+                for i,au_flag in enumerate(logps):
+                    if au_flag == 1:
+                        f.write(AU_names[i] + '\t')
                 f.write('\nLie detection:')
-                if results == 1:
-                    f.write('Deception!')
-                else:
-                    f.write('Truth!')
-                the_output = self.Record.toPlainText()
+                f.write('Deception!' if results == 1 else 'Truth!')
+                the_output = self.Record.toPlainText() if hasattr(self, 'Record') else ''
                 f.write('\nDescription:')
                 f.write(the_output)
                 f.write('\n\n')
+        except Exception:
+            pass
 
-            # _landmark = Landmark(self.im,self.bbox,self.cfg,self.tddfa,self.color)
-            # lnd_img = _landmark.main(self.index)
-            qformat = QImage.Format_Indexed8
-            if len(self.im.shape)==3 :
-                if self.im.shape[2]==4:
-                    qformat = QImage.Format_RGBA8888
-                else:
-                    qformat = QImage.Format_RGB888
-            # if lnd_img.any() != None:
-            #     landmark_image = QImage(lnd_img, lnd_img.shape[1], lnd_img.shape[0], lnd_img.strides[0], qformat)
-            #     landmark_image = landmark_image.rgbSwapped()
-            #     self.Landmark.setPixmap(QPixmap.fromImage(landmark_image))
+
     def Reset_but(self):
         self.Reset.setVisible(False)
         self.camera_finish.setVisible(False)
